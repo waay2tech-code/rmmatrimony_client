@@ -9,6 +9,20 @@ import PremiumUpgradeModal from "../components/PremiumUpgradeModal";
 import { getDefaultProfileImage, getProfileImageUrl } from '../utils/defaultImage';
 import NewBadge from '../components/NewBadge';
 
+// Normalise gender values from the API ("Male"/"Female"/"male"/"female").
+const normalizeGender = (g) => {
+  const v = (g || "").toString().trim().toLowerCase();
+  if (v === "male") return "Male";
+  if (v === "female") return "Female";
+  return "";
+};
+const oppositeGenderOf = (g) => {
+  const n = normalizeGender(g);
+  if (n === "Male") return "Female";
+  if (n === "Female") return "Male";
+  return "";
+};
+
 const SearchPage = () => {
   const [filters, setFilters] = useState({
     age: "",
@@ -21,11 +35,16 @@ const SearchPage = () => {
   const [profiles, setProfiles] = useState([]);
   const [loading, setLoading] = useState(false);
   const [currentUserId, setCurrentUserId] = useState(null);
+  const [currentUserGender, setCurrentUserGender] = useState("");
   const [currentUserProfileType, setCurrentUserProfileType] = useState(false);
   const [showFilters, setShowFilters] = useState(false);
 
   const navigate = useNavigate();
   const [showUpgradeModal, setShowUpgradeModal] = useState(false);
+
+  // Locked opposite-gender filter (business rule): a user may only browse
+  // the opposite gender. Empty only while the profile is still loading.
+  const lockedGender = oppositeGenderOf(currentUserGender);
   
   // Send interest function using service
   const sendInterest = async (receiverId) => {
@@ -40,15 +59,26 @@ const SearchPage = () => {
     }
   };
 
-  // Fetch current user ID using service
+  // Fetch current user ID + gender using service
   const fetchCurrentUser = async () => {
     try {
       const userData = await userService.getCurrentUser();
-      const userId = userData.id || userData._id || userData.profile?._id || null;
+      const profile = userData.profile || userData;
+      const userId = profile.id || profile._id || userData.id || userData._id || null;
+      const gender = normalizeGender(profile.gender || userData.gender || "");
       setCurrentUserId(userId);
+      setCurrentUserGender(gender);
+      // Lock the gender filter to the opposite gender as soon as we know it.
+      const opposite = oppositeGenderOf(gender);
+      if (opposite) {
+        setFilters((prev) => ({ ...prev, gender: opposite }));
+      }
+      return { userId, gender, opposite };
     } catch (error) {
       console.error("Error fetching current user ID", error);
       setCurrentUserId(null);
+      setCurrentUserGender("");
+      return { userId: null, gender: "", opposite: "" };
     }
   };
 
@@ -69,11 +99,15 @@ const SearchPage = () => {
   };
 
   // Fetch profiles using service
-  const fetchProfiles = async () => {
+  const fetchProfiles = async (filtersOverride) => {
     setLoading(true);
     try {
-      console.log("Fetching profiles with filters:", filters);
-      const profilesData = await userService.getAllUsers(filters);
+      // Always enforce the opposite-gender lock, even if state is stale.
+      const base = filtersOverride || filters;
+      const enforcedGender = oppositeGenderOf(currentUserGender) || base.gender;
+      const effectiveFilters = { ...base, gender: enforcedGender };
+      console.log("Fetching profiles with filters:", effectiveFilters);
+      const profilesData = await userService.getAllUsers(effectiveFilters);
       console.log("Received profiles data:", profilesData);
       setProfiles(profilesData.users || profilesData);
     } catch (error) {
@@ -86,23 +120,26 @@ const SearchPage = () => {
   // Initialize data
   useEffect(() => {
     const initialize = async () => {
-      await fetchCurrentUser();
+      const info = await fetchCurrentUser();
       await fetchUserProfileType();
+      // Fetch immediately with the locked gender so the first request is
+      // already opposite-gender scoped (no window of "any gender").
+      if (info?.userId) {
+        const enforced = oppositeGenderOf(info.gender);
+        await fetchProfiles({ ...filters, gender: enforced });
+      }
     };
     initialize();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-
-  // Fetch profiles when currentUserId is available
-  useEffect(() => {
-    if (currentUserId) {
-      fetchProfiles();
-    }
-  }, [currentUserId]);
 
   // Handle filter changes
   const handleFilterChange = (e) => {
-    const newFilters = { ...filters, [e.target.name]: e.target.value };
-    console.log("Filter changed:", e.target.name, e.target.value);
+    const { name, value } = e.target;
+    // Gender is locked to the opposite of the logged-in user; ignore tampering.
+    if (name === "gender") return;
+    const newFilters = { ...filters, [name]: value };
+    console.log("Filter changed:", name, value);
     console.log("Updated filters:", newFilters);
     setFilters(newFilters);
   };
@@ -133,16 +170,20 @@ const SearchPage = () => {
     }
   };
 
-  // Clear all filters
+  // Clear all filters (keeps the locked opposite-gender filter)
   const clearFilters = () => {
     console.log("🧹 Clearing all filters");
-    setFilters({
+    const enforcedGender = oppositeGenderOf(currentUserGender);
+    const reset = {
       age: "",
       location: "",
       religion: "",
       caste: "",
-      gender: "",
-    });
+      gender: enforcedGender,
+    };
+    setFilters(reset);
+    // Re-fetch with the reset filters (gender lock preserved).
+    fetchProfiles(reset);
   };
 
   // Loading state
@@ -257,17 +298,21 @@ const SearchPage = () => {
                     {field === "gender" ? (
                       <select
                         name={field}
-                        value={filters[field]}
+                        value={lockedGender || filters[field]}
+                        disabled
                         onChange={(e) => {
                           console.log("Gender select changed:", e.target.value);
                           handleFilterChange(e);
                         }}
-                        className="w-full p-4 border border-gray-300 rounded-xl focus:ring-2 focus:ring-red-500 focus:border-transparent transition"
+                        className="w-full p-4 border border-gray-300 rounded-xl bg-gray-100 text-gray-700 cursor-not-allowed transition"
+                        title="Matches are restricted to the opposite gender"
                       >
-                        <option value="">Select Gender</option>
-                        <option value="Male">Male</option>
-                        <option value="Female">Female</option>
-                        <option value="Other">Other</option>
+                        {/* Only the opposite gender is available (locked). */}
+                        {lockedGender ? (
+                          <option value={lockedGender}>{lockedGender}</option>
+                        ) : (
+                          <option value="">Loading...</option>
+                        )}
                       </select>
                     ) : (
                       <input
